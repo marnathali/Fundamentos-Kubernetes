@@ -1,8 +1,11 @@
 """Pruebas de la CLI sin acceso al Docker ni al kubeconfig del usuario."""
+import json
 import os
 import pty
+import shutil
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -10,7 +13,54 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[2] / "semana-01-arquitectura/0.prepara-tu-laboratorio/setup-lab.sh"
 
 
+class Distribucion(unittest.TestCase):
+    def test_script_sincronizado(self):
+        build = SCRIPT.parent / "setup-lab" / "build.py"
+        subprocess.run([sys.executable, str(build), "--check"], check=True)
+
+    def test_contrato_productos(self):
+        products = ("cilium", "calico", "loadbalancer", "metrics-server", "headlamp",
+                    "prometheus", "grafana", "argocd", "harbor", "trivy")
+        for product in products:
+            with self.subTest(product=product):
+                module = SCRIPT.parent / "setup-lab" / "components" / (product + ".bash")
+                operations = ["install", "healthy", "installed"]
+                if product not in ("cilium", "calico", "loadbalancer"):
+                    operations.append("uninstall")
+                functions = [op + "_" + product.replace("-", "_") for op in operations]
+                subprocess.run(["bash", "-ec", 'source "$1"; shift; for f; do declare -F "$f" >/dev/null; done',
+                                "test", str(module), *functions], check=True)
+
+    def test_grafana_comparte_release_con_prometheus(self):
+        modules = SCRIPT.parent / "setup-lab"
+        for lb, service in (("S", "LoadBalancer"), ("N", "NodePort")):
+            with self.subTest(lb=lb):
+                result = subprocess.run(["bash", "-euc", """
+                    source componentes.bash
+                    source components/prometheus.bash
+                    source components/grafana.bash
+                    ensure_namespace() { :; }
+                    helm() { echo "$*"; }
+                    PROMETHEUS_NS=monitoring PROMETHEUS_RELEASE=demo PROMETHEUS_VERSION=1.0
+                    INSTALL_LB=$1 good='' reset='' GRAFANA_PASSWORD=dummy
+                    install_grafana
+                """, "test", lb], cwd=modules, text=True, capture_output=True, check=True)
+                self.assertEqual(result.stdout.count("upgrade --install demo "), 1)
+                self.assertIn("grafana.service.type=" + service, result.stdout)
+
+    def test_script_independiente(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / SCRIPT.name
+            script.write_bytes(SCRIPT.read_bytes())
+            result = subprocess.run(["bash", str(script), "--help"], cwd=directory,
+                                    env=dict(os.environ, HOME=directory, KUBECAFE_NO_UPDATE_CHECK="1"),
+                                    text=True, capture_output=True, check=True, timeout=10)
+            self.assertIn("doctor", result.stdout)
+
+
 class SetupLab(unittest.TestCase):
+    script = SCRIPT
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -20,6 +70,7 @@ class SetupLab(unittest.TestCase):
             stub.write_text("""#!/bin/bash
 echo "${0##*/} $*" >> "$HOME/calls"
 case "${0##*/} $1" in
+  "docker stats") if [[ -e "$HOME/stats" ]]; then cat "$HOME/stats"; else echo '3.5% 1GiB / 8GiB'; fi ;;
   "docker info") echo "4 8200000000" ;;
   "kind get") echo "using docker due to KIND_EXPERIMENTAL_PROVIDER" >&2; echo "demo" ;;
   "kubectl --request-timeout=10s"|"kubectl run"|"kubectl logs"|"kubectl delete") exit 0 ;;
@@ -32,7 +83,13 @@ case "${0##*/} $1" in
     esac ;;
   "kubectl get")
     case "$2" in
-      nodes) printf 'True ' ;;
+      nodes)
+        if [[ "$*" == *"-o json "* ]]; then
+          echo '{"items":[{"metadata":{"name":"n"},"spec":{},"status":{"allocatable":{"cpu":"4","memory":"8Gi"},"conditions":[{"type":"Ready","status":"True"}]}}]}'
+        else
+          printf 'True '
+        fi ;;
+      pods) echo '{"items":[]}' ;;
       sc) echo false ;;
       *) exit 42 ;;
     esac ;;
@@ -46,7 +103,7 @@ esac
 
     def cli(self, *args, stdin="", ok=True, cols=80):
         env = {"COLUMNS": str(cols), "HOME": str(self.root), "PATH": f"{self.root}:{os.environ['PATH']}"}
-        result = subprocess.run(["bash", str(SCRIPT), *args], input=stdin, env=env,
+        result = subprocess.run(["bash", str(self.script), *args], input=stdin, env=env,
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stdout + result.stderr)
         return result.stdout + result.stderr
@@ -65,6 +122,140 @@ esac
         out = self.cli("clean", "--name", "demo", "--week", "04")
         self.assertIn("Recursos temporales", out)
         self.assertIn("kind get kubeconfig --name demo", (self.root / "calls").read_text())
+
+    def test_menu_v12(self):
+        for cols in (40, 80):
+            menu = self.cli("menu-v1.2", stdin="0\n", cols=cols)
+            self.assertIn("[8] Eliminar clúster", menu)
+            self.assertIn("[9] Verificar DNS", menu)
+            row = next(line for line in menu.splitlines() if "[1]" in line)
+            self.assertEqual("[2]" in row, cols == 80)
+        out = self.cli("menu-v1.2", stdin="8\ndemo\nELIMINAR otro\n")
+        self.assertIn("cancelada", out)
+        self.assertNotIn("kind delete", (self.root / "calls").read_text())
+
+    def test_catalogo_sin_docker(self):
+        out = self.cli("catalog")
+        self.assertIn("loadbalancer", out)
+        self.assertIn("junto con prometheus", out)
+        self.assertFalse((self.root / "calls").exists())
+        self.assertRegex(self.cli("catalog", "--name", "demo"), r"loadbalancer.*bloqueado")
+        self.assertIn("prometheus grafana", self.cli(
+            "uninstall", "--component", "grafana", "--name", "demo", "--dry-run"))
+
+    def test_catalogo_rechaza_cni_incompatible(self):
+        out = self.cli("install", "--name", "demo", "--component", "loadbalancer", ok=False)
+        self.assertIn("no es compatible", out)
+        self.assertNotIn("kubectl apply", (self.root / "calls").read_text())
+
+    def test_dependencias_catalogo(self):
+        src = shutil.copytree(SCRIPT.parent / "setup-lab", self.root / "setup-lab")
+        manifest = src / "catalogo.txt"
+        original = manifest.read_text()
+        for name in ("uno", "dos", "tres"):
+            (src / "components" / (name + ".bash")).write_text(f"""
+healthy_{name}() {{ test -e "$HOME/{name}"; }}
+installed_{name}() {{ healthy_{name}; }}
+install_{name}() {{ echo {name} >> "$HOME/order"; touch "$HOME/{name}"; }}
+uninstall_{name}() {{ echo unexpected >> "$HOME/order"; }}
+""")
+        build = [sys.executable, str(src / "build.py")]
+        for dependency, expected in (("ausente", "desconocida"), ("dos", "circular"), ("-", "")):
+            manifest.write_text(original +
+                                f"uno extra default TRIVY_VERSION - {dependency} uno\n"
+                                "dos extra default TRIVY_VERSION - uno dos\n"
+                                "tres extra default TRIVY_VERSION - dos,uno tres\n")
+            result = subprocess.run(build, capture_output=True, text=True)
+            if expected:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, result.stderr)
+            else:
+                self.assertEqual(result.returncode, 0, result.stderr)
+        self.script = self.root / "setup-lab.sh"
+        self.assertIn("tres", self.cli("catalog"))
+        for shell in ("bash", "zsh"):
+            self.assertIn("tres", self.cli("completion", shell))
+        for _ in range(2):
+            self.cli("install", "--component", "tres", "--name", "demo")
+        out = self.cli("uninstall", "--component", "uno", "--name", "demo", ok=False)
+        self.assertIn("Retira primero dos", out)
+        self.assertEqual((self.root / "order").read_text().splitlines(), ["uno", "dos", "tres"])
+
+    def test_stacks_offline_y_argumentos(self):
+        result = self.cli("stacks")
+        self.assertIn("observabilidad", result)
+        self.assertIn("prometheus, grafana", result)
+        self.assertFalse((self.root / "calls").exists())
+        for args in (("install", "--stack", "otro"),
+                     ("install", "--stack", "gitops", "--component", "harbor"),
+                     ("verify", "--stack", "final", "--week", "03"),
+                     ("delete", "--stack", "operacion")):
+            self.cli(*args, ok=False)
+        for shell in ("bash", "zsh"):
+            self.assertIn("observabilidad", self.cli("completion", shell))
+
+    def test_generador_rechaza_stacks_invalidos(self):
+        src = shutil.copytree(SCRIPT.parent / "setup-lab", self.root / "setup-lab")
+        path = src / "stacks.json"
+        data = json.loads(path.read_text())
+        for members, message in [(["inexistente"], "Producto desconocido"),
+                                 (["loadbalancer", "calico"], "CNI incompatibles"),
+                                 (["grafana"], "estimación válida")]:
+            data["stacks"] = {"prueba": members}
+            data["estimaciones_mcpu_mib"] = {}
+            path.write_text(json.dumps(data))
+            result = subprocess.run([sys.executable, str(src / "build.py")],
+                                    text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(message, result.stderr)
+            self.assertFalse((self.root / SCRIPT.name).exists())
+
+    def test_stack_presupuesto_y_deduplicacion(self):
+        args = ("install", "--name", "demo", "--stack", "observabilidad")
+        out = self.cli(*args, "--dry-run")
+        self.assertEqual(out.count("Pendiente"), 2)
+        self.assertRegex(out, r"RAM .*1664\s*\n")
+        self.assertIn("suficiente", out)
+        (self.root / "stats").write_text("2.0% 7GiB / 8GiB")
+        self.assertIn("Capacidad insuficiente", self.cli(*args, ok=False))
+        (self.root / "stats").write_text("390.0% 1GiB / 8GiB")
+        self.assertIn("Insuficiente CPU", self.cli(*args, ok=False))
+        (self.root / "stats").write_text("")
+        self.assertIn("Medición incompleta", self.cli(*args, ok=False))
+        calls = (self.root / "calls").read_text()
+        self.assertNotIn("helm upgrade", calls)
+        self.assertNotIn("kubectl apply", calls)
+
+    def test_reservas_kind_comparten_motor(self):
+        import runpy
+        model = runpy.run_path(str(SCRIPT.parent / "setup-lab" / "recursos.py"))
+        nodes = [{"metadata": {"name": name}, "spec": {},
+                  "status": {"allocatable": {"cpu": "4", "memory": "4Gi"},
+                             "conditions": [{"type": "Ready", "status": "True"}]}}
+                 for name in ("n1", "n2")]
+        pods = [{"status": {"phase": "Running"},
+                 "spec": {"nodeName": name, "containers": [
+                     {"resources": {"requests": {"cpu": "1200m", "memory": "1Gi"}}}]}}
+                for name in ("n1", "n2")]
+        cpu, mem = model["budget"](4, 4096 * 1024**2, "5% 128MiB / 4GiB", nodes, pods)
+        self.assertEqual(cpu[-1], 1200)
+        self.assertEqual(mem[-1], 1638)
+        pending = {"status": {"phase": "Pending"}, "spec": {"containers": [
+            {"resources": {"requests": {"cpu": "3"}}}]}}
+        cpu, _ = model["budget"](4, 4096 * 1024**2, "5% 128MiB / 4GiB", nodes, pods + [pending])
+        self.assertEqual(cpu[-1], 0)
+        self.assertEqual(model["request"]({"initContainers": [
+            {"resources": {"requests": {"memory": "500Mi"}}}],
+            "containers": [{"resources": {"requests": {"memory": "200Mi"}}}]}, "memory"), 500)
+
+    def test_stack_red_incompatible(self):
+        out = self.cli("install", "--name", "demo", "--stack", "networking", ok=False)
+        self.assertIn("no es compatible", out)
+        self.assertNotIn("docker stats", (self.root / "calls").read_text())
+
+    def test_verificar_stack_no_instala(self):
+        self.cli("verify", "--name", "demo", "--stack", "gitops", ok=False)
+        self.assertNotIn("helm upgrade", (self.root / "calls").read_text())
 
     def test_perfiles(self):
         for perfil, nodos, omitidos in [
